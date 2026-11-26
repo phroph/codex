@@ -53,6 +53,9 @@ pub struct SpawnAgentOptions {
     pub cyber_access_program: Option<CyberAccessProgram>,
     /// Parent selections apply to the first turn and may need adapting to the child's model.
     pub cyber_access_program_source: SpawnProgramSource,
+    /// Structured response contract for the child's initial turn, when requested by
+    /// a native caller. Ordinary delegated work keeps its unrestricted final output.
+    pub final_output_json_schema: Option<serde_json::Value>,
 }
 
 /// Identity and status observed from a loaded agent, without a handle to its runtime.

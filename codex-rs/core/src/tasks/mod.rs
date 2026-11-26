@@ -365,6 +365,17 @@ impl Session {
                     reason: NotSubmittedReason::ServerDraining,
                 };
             }
+            if let Some(admission) = turn_context
+                .extension_data
+                .get::<crate::session::WorkflowContinuationAdmission>()
+                && active
+                    .as_ref()
+                    .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, &admission.reservation))
+            {
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Superseded,
+                };
+            }
             let turn = active.get_or_insert_with(ActiveTurn::default);
             debug_assert!(turn.task.is_none());
             turn.turn_id = Some(turn_context.sub_id.clone());
@@ -380,6 +391,26 @@ impl Session {
         .await;
 
         let mut active = self.active_turn.lock().await;
+        if let Some(admission) = turn_context
+            .extension_data
+            .get::<crate::session::WorkflowContinuationAdmission>()
+        {
+            let reserved = active
+                .as_ref()
+                .is_some_and(|turn| Arc::ptr_eq(&turn.turn_state, &admission.reservation));
+            if !reserved
+                || !self
+                    .workflow_continuation_is_current(&admission.previous_turn_id)
+                    .await
+            {
+                if reserved {
+                    *active = None;
+                }
+                return TurnInputSubmission::NotSubmitted {
+                    reason: NotSubmittedReason::Superseded,
+                };
+            }
+        }
         // Shutdown closes registration before taking this same lock to abort active work.
         if self.turn_starts_closed() {
             return TurnInputSubmission::NotSubmitted {

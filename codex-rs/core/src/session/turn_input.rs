@@ -72,6 +72,12 @@ enum TurnStartKind {
     Recovery,
 }
 
+/// Retains the reservation and lineage that authorized one workflow continuation.
+pub(crate) struct WorkflowContinuationAdmission {
+    pub(crate) previous_turn_id: String,
+    pub(crate) reservation: Arc<tokio::sync::Mutex<TurnState>>,
+}
+
 impl TurnStartKind {
     fn permits_mode(self, mode: ModeKind) -> bool {
         match self {
@@ -339,11 +345,13 @@ async fn handle_inner(
                 kind,
                 /*expected_previous_turn_id*/ None,
                 realtime_handoff_id,
+                /*reject_interrupted*/ false,
             )
             .await
         }
         TurnInputMode::ContinueIfIdle {
             expected_previous_turn_id,
+            reject_interrupted,
         } => {
             let mut request = request;
             match &request.request.input {
@@ -367,6 +375,7 @@ async fn handle_inner(
                 TurnStartKind::Recovery,
                 Some(expected_previous_turn_id),
                 realtime_handoff_id,
+                reject_interrupted,
             )
             .await
         }
@@ -421,6 +430,7 @@ pub(super) async fn handle_recovery(
         TurnStartKind::Recovery,
         /*expected_previous_turn_id*/ None,
         /*realtime_handoff_id*/ None,
+        /*reject_interrupted*/ false,
     )
     .await;
     if let Ok(TurnInputSubmission::Started { turn_id, .. }) = &result {
@@ -593,6 +603,7 @@ async fn start_if_idle(
     kind: TurnStartKind,
     expected_previous_turn_id: Option<String>,
     realtime_handoff_id: Option<uuid::Uuid>,
+    reject_interrupted: bool,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
@@ -647,11 +658,11 @@ async fn start_if_idle(
 
     let turn_state = {
         let mut active_turn = session.active_turn.lock().await;
-        if let Some(expected) = expected_previous_turn_id {
+        if let Some(expected) = &expected_previous_turn_id {
             let state = session.state.lock().await;
             // A registered successor already owns this work, even if it is still running.
             // An unregistered reservation can still fail to start and must be retried.
-            if state.last_started_turn_id.as_ref() != Some(&expected)
+            if state.last_started_turn_id.as_ref() != Some(expected)
                 && (state.last_started_turn_id.is_some() || active_turn.is_none())
             {
                 return Ok(TurnInputSubmission::NotSubmitted {
@@ -668,6 +679,16 @@ async fn start_if_idle(
         // stop cannot create a loop of new turns that never reach the provider.
         if kind != TurnStartKind::User {
             session.check_rollout_budget()?;
+        }
+        if reject_interrupted
+            && let Some(previous_turn_id) = expected_previous_turn_id.as_deref()
+            && !session
+                .workflow_continuation_is_current(previous_turn_id)
+                .await
+        {
+            return Ok(TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::Superseded,
+            });
         }
         let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
         Arc::clone(&active_turn.turn_state)
@@ -723,6 +744,14 @@ async fn start_if_idle(
     let mut task_input =
         merge_additional_context_input(session, &turn_context, additional_context).await;
     let sender_messages = capture_sender_user_messages(session, &mut input).await;
+    if reject_interrupted && let Some(previous_turn_id) = expected_previous_turn_id {
+        turn_context
+            .extension_data
+            .insert(WorkflowContinuationAdmission {
+                previous_turn_id,
+                reservation: Arc::clone(&turn_state),
+            });
+    }
     match kind {
         TurnStartKind::User => {
             session.clear_connector_selection().await;

@@ -1,6 +1,7 @@
 use super::agent;
 use codex_config::Constrained;
 use codex_core::config::Permissions;
+use codex_features::Feature;
 use codex_model_provider::create_model_provider;
 use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
@@ -89,6 +90,19 @@ async fn consolidation_uses_canonical_parent_enforcement() -> anyhow::Result<()>
                 .file_system_sandbox_policy()
                 .resolve_for_enforcement(root.as_path(), FileSystemPolicyProjection::Native)?,
         );
+        // Consolidation must not delegate: no agent tools from any source, and no
+        // native workflows (which could not plan from an internal thread anyway).
+        assert!(!agent_config.agents_enabled);
+        for feature in [
+            Feature::Collab,
+            Feature::MultiAgentV2,
+            Feature::WorkflowOrchestration,
+        ] {
+            assert!(
+                !agent_config.features.enabled(feature),
+                "{feature:?} must be disabled for consolidation"
+            );
+        }
     }
 
     let mut constrained_config = test.config.clone();

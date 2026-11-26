@@ -37,6 +37,7 @@ use codex_tools::ToolExposure;
 use codex_tools::ToolName;
 use codex_tools::ToolOutput;
 use codex_tools::ToolSpec;
+use codex_tools::create_tools_json_for_responses_lite;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
@@ -2893,6 +2894,11 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
             .exposure(&ToolName::namespaced(MULTI_AGENT_V2_NAMESPACE, "spawn_agent").to_string()),
         ToolExposure::DirectModelOnly
     );
+    direct_model_only.assert_visible_contains(&["workflows"]);
+    assert_eq!(
+        direct_model_only.exposure(&ToolName::namespaced("workflows", "workflow").to_string()),
+        ToolExposure::DirectModelOnly
+    );
 }
 
 #[tokio::test]
@@ -2950,6 +2956,121 @@ async fn multi_agent_v2_can_disable_wait_agent() {
     plan.assert_visible_lacks(&["clock"]);
     plan.assert_registered_lacks(&["collaboration.wait_agent", "clock.sleep"]);
     assert!(plan.can_manage_children);
+}
+
+#[tokio::test]
+async fn workflow_requires_its_feature_and_native_v2_tools() {
+    let workflow_name = ToolName::namespaced("workflows", "workflow").to_string();
+    for (multi_agent_v2, workflow_enabled, disable_native_tools, expected) in [
+        (true, true, false, true),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+    ] {
+        let plan = probe(|turn| {
+            set_feature(turn, Feature::MultiAgentV2, multi_agent_v2);
+            set_feature(turn, Feature::WorkflowOrchestration, workflow_enabled);
+            update_config(turn, |config| {
+                config.multi_agent_v2.disable_native_tools = disable_native_tools;
+            });
+        })
+        .await;
+
+        if expected {
+            plan.assert_registered_contains(&[&workflow_name]);
+        } else {
+            plan.assert_registered_lacks(&[&workflow_name, "workflow"]);
+        }
+    }
+}
+
+/// Workflows need a user-owned, persisted thread: internal threads cannot be
+/// forked for the planner, ephemeral threads have no rollout, and a worker's
+/// report would be captured before a nested workflow finished.
+#[tokio::test]
+async fn workflow_is_offered_only_to_persisted_user_owned_threads() {
+    let workflow_name = ToolName::namespaced("workflows", "workflow").to_string();
+    for (case, expected) in [
+        ("root", true),
+        ("ephemeral", false),
+        ("internal", false),
+        ("sub_agent", false),
+    ] {
+        let plan = probe(|turn| {
+            set_feature(turn, Feature::MultiAgentV2, true);
+            set_feature(turn, Feature::WorkflowOrchestration, true);
+            match case {
+                "ephemeral" => update_config(turn, |config| config.ephemeral = true),
+                "internal" => {
+                    turn.session_source = SessionSource::Internal(
+                        codex_protocol::protocol::InternalSessionSource::MemoryConsolidation,
+                    );
+                }
+                "sub_agent" => {
+                    turn.session_source =
+                        SessionSource::SubAgent(SubAgentSource::Other("workflow worker".into()));
+                }
+                _ => {}
+            }
+        })
+        .await;
+        if expected {
+            plan.assert_registered_contains(&[&workflow_name]);
+        } else {
+            plan.assert_registered_lacks(&[&workflow_name, "workflow"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_namespace_is_independent_of_reserved_multi_agent_namespace() {
+    for configured_namespace in [None, Some("agents")] {
+        let plan = probe(|turn| {
+            set_feature(turn, Feature::MultiAgentV2, /*enabled*/ true);
+            set_feature(turn, Feature::WorkflowOrchestration, /*enabled*/ true);
+            update_config(turn, |config| {
+                if let Some(namespace) = configured_namespace {
+                    config.multi_agent_v2.tool_namespace = Some(namespace.to_string());
+                }
+            });
+        })
+        .await;
+
+        let agent_namespace = configured_namespace.unwrap_or(MULTI_AGENT_V2_NAMESPACE);
+        plan.assert_registered_contains(&[
+            &ToolName::namespaced("workflows", "workflow").to_string(),
+            &ToolName::namespaced(agent_namespace, "spawn_agent").to_string(),
+        ]);
+        plan.assert_registered_lacks(&[
+            &ToolName::namespaced("collaboration", "workflow").to_string(),
+            &ToolName::namespaced("agents", "workflow").to_string(),
+            "workflow",
+        ]);
+        assert_eq!(
+            plan.namespace_function_names("workflows"),
+            &["workflow".to_string()]
+        );
+        assert!(
+            !plan
+                .namespace_function_names(agent_namespace)
+                .iter()
+                .any(|name| name == "workflow")
+        );
+
+        // Exercise the serializer used for actual additional_tools requests too:
+        // mock model responses do not enforce the service's reserved namespace rules.
+        let declarations = create_tools_json_for_responses_lite(&plan.visible_specs).unwrap();
+        let workflow_namespaces = declarations
+            .iter()
+            .filter(|namespace| {
+                namespace["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "workflow"))
+            })
+            .map(|namespace| namespace["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(workflow_namespaces, vec!["workflows"]);
+    }
 }
 
 #[tokio::test]
@@ -3073,6 +3194,14 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
             "expected {tool_name} in agents namespace"
         );
     }
+    assert_eq!(
+        namespaced.namespace_function_names("workflows"),
+        &["workflow".to_string()]
+    );
+    assert_eq!(
+        namespaced.exposure(&ToolName::namespaced("workflows", "workflow").to_string()),
+        namespaced.exposure(&ToolName::namespaced("agents", "spawn_agent").to_string())
+    );
 }
 
 #[tokio::test]
@@ -3137,6 +3266,7 @@ async fn multi_agent_v2_bedrock_workers_only_delegate_when_model_supports_v2() {
 
         let spawn_agent_name = ToolName::namespaced("agents", "spawn_agent").to_string();
         let followup_task_name = ToolName::namespaced("agents", "followup_task").to_string();
+        let workflow_name = ToolName::namespaced("workflows", "workflow").to_string();
         assert_eq!(plan.can_manage_children, supports_delegation);
         if supports_delegation {
             plan.assert_visible_contains(&["agents"]);
@@ -3145,6 +3275,9 @@ async fn multi_agent_v2_bedrock_workers_only_delegate_when_model_supports_v2() {
             plan.assert_visible_lacks(&["agents"]);
             plan.assert_registered_lacks(&[&spawn_agent_name, &followup_task_name]);
         }
+        // Workers may delegate, but never own a native workflow: their report
+        // would be captured before a nested workflow finished.
+        plan.assert_registered_lacks(&[&workflow_name]);
     }
 }
 
@@ -3222,6 +3355,7 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
             "wait",
             "request_user_input",
             "agents",
+            "workflows",
             // Hosted Responses tool.
             "web_search",
         ]
@@ -3248,6 +3382,14 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
             "expected {tool_name} in agents namespace"
         );
     }
+    assert_eq!(
+        plan.namespace_function_names("workflows"),
+        &["workflow".to_string()]
+    );
+    assert_eq!(
+        plan.exposure(&ToolName::namespaced("workflows", "workflow").to_string()),
+        ToolExposure::DirectModelOnly
+    );
 }
 
 #[tokio::test]
@@ -3388,6 +3530,7 @@ async fn hosted_web_search_and_standalone_image_generation_follow_runtime_gates(
             "request_user_input",
             // Multi-agent v2 tools.
             MULTI_AGENT_V2_NAMESPACE,
+            "workflows",
             // Hosted Responses tools.
             "web_search",
         ]

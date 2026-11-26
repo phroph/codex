@@ -62,7 +62,12 @@ use tracing::info;
 use tracing::warn;
 
 pub async fn interrupt(sess: &Arc<Session>) {
-    sess.interrupt_task(sess.active_turn.lock().await).await;
+    let interrupted_workflow = crate::workflow::interrupt_owner(sess).await;
+    let active = sess.active_turn.lock().await;
+    if interrupted_workflow {
+        sess.state.lock().await.last_started_turn_id = None;
+    }
+    sess.interrupt_task(active).await;
 }
 
 pub async fn clean_background_terminals(sess: &Arc<Session>) {

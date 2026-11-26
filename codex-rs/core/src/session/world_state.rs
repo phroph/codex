@@ -7,6 +7,7 @@ use super::turn_context::TurnContext;
 use crate::agent::host::AgentRuntimeServices;
 use crate::agent::host::AgentSessionReader;
 use crate::connectors;
+use crate::context::MultiAgentRoleInstructions;
 use crate::context::TokenBudgetContext;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
@@ -30,6 +31,7 @@ use crate::context::world_state::TopLevelToolsState;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::format_agent_paths;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
+use crate::tools::handlers::workflow::WORKFLOW_TOOL_NAMESPACE;
 use codex_connectors::AppToolPolicyEvaluator;
 use codex_extension_api::WorldStateContributionInput;
 use codex_features::Feature;
@@ -44,6 +46,34 @@ use codex_protocol::models::ContentItemNamespace;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+
+const WORKFLOW_ORCHESTRATION_GUIDANCE: &str = r#"Native workflow design and execution are available through `workflows.workflow`. Respect the current multi-agent mode and the user's scope. For complex work involving several bodies of evidence, interacting components, or findings that determine later actions, invoke start with workflow_id and the user's goal, context and constraints. The runtime first runs a native planning agent to design concrete deliverables and their information dependencies, then executes that design. Do not substitute a flat batch of topic specialists for this planning phase. A supplied plan is only a proposal; the planner still designs against the objective. Keep simple work and a single focused delegation direct.
+
+Workflows may combine parallel branches, dependent integration or implementation tasks, and a frontier whose next work depends on actual findings. No fixed investigator/verifier/critic sequence is required. The design records its strategy, completion criteria and deferred decisions; use those to coordinate the objective. The runtime schedules ready tasks, supplies attributed reports to their consumers, and publishes its checklist. Do not duplicate this with manual report relays or separate update_plan calls.
+
+When workers return, a designed workflow enters awaiting_decision. Inspect the reports and the original evidence for load-bearing claims, reconcile material disagreements, and assess the completion criteria. If the findings determine additional useful work, call advance with that assessment: a new planning pass uses the returned evidence to design the next frontier. For a narrow known adjustment use revise with concrete deliverables and input uses. Call finish with an explicit assessment only when the user's requested outcome is handled; worker completion alone is insufficient. These are autonomous coordinator decisions, not requests for user approval. Do not stop after the first parallel batch when its results leave the requested diagnosis, integration, implementation or acceptance work undone. Do not manufacture caveats or compulsory review layers when the evidence already resolves the objective.
+
+When the workflow's acceptance review is enabled, the first finish of a designed workflow must include draft_answer: the complete answer you intend to give the user. Independent specialist reviewers that did not do the work then check it against the user's own messages and the evidence, and the workflow returns to awaiting_decision with findings ranked by severity. These findings are evidence about your answer, not ceremony. For each blocking or major finding, correct the final answer, disprove it with evidence, advance to do the required work, or accept it as a stated risk. Facts a reviewer introduces (counterexamples, counts, pairings, measurements) are claims: re-derive each one fully, not only its magnitude, before putting it in your answer. Then finish with assessment, review_response and final_answer, the exact text you will deliver. If final_answer differs from the reviewed text, a delta reviewer checks the changes before completion. Deliver final_answer unchanged, and only after the workflow completes. Reviewers are independent of you: never message, steer or reassign them, and while they work call wait or end your turn instead of polling or sleeping. Individual reviewer results are withheld until the whole panel returns. Avoid asserting conclusions in progress messages before the review returns; say what is still being checked."#;
+
+fn with_workflow_guidance(
+    instructions: Option<MultiAgentRoleInstructions>,
+    workflow_available: bool,
+) -> Option<MultiAgentRoleInstructions> {
+    if !workflow_available {
+        return instructions;
+    }
+    let mut instructions =
+        instructions.unwrap_or_else(|| MultiAgentRoleInstructions::Configured(String::new()));
+    let text = match &mut instructions {
+        MultiAgentRoleInstructions::Configured(text)
+        | MultiAgentRoleInstructions::Composed { base: text, .. } => text,
+    };
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(WORKFLOW_ORCHESTRATION_GUIDANCE);
+    Some(instructions)
+}
 
 impl Session {
     pub(super) fn host_roster_reader(
@@ -483,7 +513,14 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(step_context) {
+        let workflow_available = turn_context.multi_agent_version == MultiAgentVersion::V2
+            && step_context
+                .tool_router
+                .exposes_tool(&ToolName::namespaced(WORKFLOW_TOOL_NAMESPACE, "workflow"));
+        if let Some(usage_hint_text) = with_workflow_guidance(
+            super::multi_agents::usage_hint_text(step_context),
+            workflow_available,
+        ) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);
@@ -540,5 +577,64 @@ impl Session {
             ));
         }
         Ok(world_state)
+    }
+}
+
+#[cfg(test)]
+mod workflow_guidance_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_workflow_does_not_change_role_instructions() {
+        assert_eq!(with_workflow_guidance(None, false), None);
+        let instructions = MultiAgentRoleInstructions::Configured("Configured role".to_string());
+        assert_eq!(
+            with_workflow_guidance(Some(instructions.clone()), false),
+            Some(instructions)
+        );
+    }
+
+    #[test]
+    fn available_workflow_survives_configured_and_suppressed_roles() {
+        assert_eq!(
+            with_workflow_guidance(None, true),
+            Some(MultiAgentRoleInstructions::Configured(
+                WORKFLOW_ORCHESTRATION_GUIDANCE.to_string()
+            ))
+        );
+        assert_eq!(
+            with_workflow_guidance(
+                Some(MultiAgentRoleInstructions::Configured(
+                    "Configured role".to_string()
+                )),
+                true,
+            ),
+            Some(MultiAgentRoleInstructions::Configured(format!(
+                "Configured role\n\n{WORKFLOW_ORCHESTRATION_GUIDANCE}"
+            )))
+        );
+    }
+
+    #[test]
+    fn available_workflow_preserves_catalog_role_capabilities() {
+        let instructions = MultiAgentRoleInstructions::Composed {
+            base: "Catalog role".to_string(),
+            marked: true,
+            omit_update_plan_instructions: true,
+            max_concurrency: 4,
+            wait_agent_enabled: false,
+            expose_model_overrides: true,
+        };
+        assert_eq!(
+            with_workflow_guidance(Some(instructions), true),
+            Some(MultiAgentRoleInstructions::Composed {
+                base: format!("Catalog role\n\n{WORKFLOW_ORCHESTRATION_GUIDANCE}"),
+                marked: true,
+                omit_update_plan_instructions: true,
+                max_concurrency: 4,
+                wait_agent_enabled: false,
+                expose_model_overrides: true,
+            })
+        );
     }
 }

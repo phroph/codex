@@ -119,6 +119,7 @@ mod mcp_tool_approval_templates;
 mod mcp_tool_exposure;
 mod model_search;
 mod network_policy_decision;
+pub(crate) mod workflow;
 pub use mcp::McpManager;
 pub use mcp::McpServersDisabled;
 mod original_image_detail;

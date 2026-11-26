@@ -995,6 +995,7 @@ impl LocalAgentControl {
             root_turn_id: options.root_turn_id,
             cyber_access_program,
             inherited_client_metadata: options.inherited_client_metadata,
+            final_output_json_schema: options.final_output_json_schema,
             ..Default::default()
         };
         let input_admission_started_at = Instant::now();

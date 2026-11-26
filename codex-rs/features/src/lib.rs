@@ -260,6 +260,12 @@ pub enum Feature {
     Collab,
     /// Enable task-path-based multi-agent routing.
     MultiAgentV2,
+    /// Execute adaptive, task-specific workflows through the native multi-agent runtime.
+    WorkflowOrchestration,
+    /// Run independent lens-specialized acceptance reviewers on a designed workflow's draft answer.
+    WorkflowReview,
+    /// Use one combined acceptance reviewer instead of the specialist panel (cost/recall A/B).
+    WorkflowReviewCompact,
     /// Keep spawn model choices in append-only context instead of tool descriptions.
     ModelCatalogInContext,
     /// Inherit client-defined dynamic tools in fresh V2 subagents.
@@ -1718,6 +1724,36 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::MultiAgentV2,
         key: "multi_agent_v2",
         stage: Stage::Stable,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::WorkflowOrchestration,
+        key: "workflow_orchestration",
+        stage: Stage::Experimental {
+            name: "Workflow orchestration",
+            menu_description: "Coordinate complex work with adaptive groups and task dependencies.",
+            announcement: "",
+        },
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::WorkflowReview,
+        key: "workflow_review",
+        stage: Stage::Experimental {
+            name: "Workflow acceptance review",
+            menu_description: "Check a workflow's draft answer with independent specialist reviewers before it completes.",
+            announcement: "",
+        },
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::WorkflowReviewCompact,
+        key: "workflow_review_compact",
+        stage: Stage::Experimental {
+            name: "Compact workflow acceptance review",
+            menu_description: "Use one combined reviewer instead of four specialist reviewers, to compare cost and recall.",
+            announcement: "",
+        },
         default_enabled: false,
     },
     FeatureSpec {

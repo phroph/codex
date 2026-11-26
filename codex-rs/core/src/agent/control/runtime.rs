@@ -5,6 +5,7 @@ use super::LocalAgentControl;
 use super::execution::AgentExecutionLimiter;
 use super::residency::V2Residency;
 use crate::agent::api::AgentControl;
+use crate::agent::api::WorkflowAgentOutcome;
 use crate::agent::registry::AgentRegistry;
 use crate::config::RolloutBudgetConfig;
 use crate::rollout_budget::RolloutBudget;
@@ -239,6 +240,7 @@ pub(crate) struct LocalAgentRuntime {
     pub(super) residency: Arc<V2Residency>,
     pub(super) unconfirmed_results: Arc<AtomicUsize>,
     pub(super) mailboxes: Arc<super::mailbox::Mailboxes>,
+    pub(super) workflow_outcomes: tokio::sync::broadcast::Sender<WorkflowAgentOutcome>,
     /// Shared by every session in this tree, including private delegates.
     pub(crate) shutdown: CancellationToken,
     shutdown_state: Arc<AgentTreeShutdownState>,
@@ -257,6 +259,7 @@ impl LocalAgentRuntime {
             residency: Arc::default(),
             unconfirmed_results: Arc::default(),
             mailboxes: Arc::default(),
+            workflow_outcomes: tokio::sync::broadcast::channel(256).0,
             shutdown: CancellationToken::new(),
             shutdown_state: Arc::default(),
             agent_execution_limiter: Arc::default(),
@@ -313,6 +316,11 @@ impl LocalAgentRuntime {
             session_id,
             runtime: self.clone(),
         }
+    }
+
+    pub(crate) fn publish_workflow_outcome(&self, outcome: WorkflowAgentOutcome) {
+        // Workflows are optional; having no subscriber is the ordinary case.
+        let _ = self.workflow_outcomes.send(outcome);
     }
 }
 
