@@ -110,6 +110,7 @@ mod model_provider_config_tests;
 mod model_provider_enforcement;
 mod model_provider_list_tests;
 mod multi_agent_v2_developer_instructions;
+mod nested_exec_wait_experiment;
 mod otel;
 mod output_schema;
 mod permission_profile_list;
